@@ -16,6 +16,7 @@ import queue
 import shutil
 import threading
 import subprocess
+import posixpath
 import urllib.request
 from pathlib import Path
 import tkinter as tk
@@ -462,9 +463,41 @@ class App:
         self.queue = queue.Queue()
         self.worker = None
         self.stop_event = threading.Event()
+        self._sftp = None        # connessione SFTP attiva (se remoto)
+        self._remote_host = None
+
+        # --- notebook: Sottotitoli | Biografie attori ---
+        self.notebook = ttk.Notebook(root)
+        self.notebook.pack(fill="both", expand=True)
+        self.tab_subs = ttk.Frame(self.notebook)
+        self.notebook.add(self.tab_subs, text="Sottotitoli")
+        try:
+            self.tab_bios = ttk.Frame(self.notebook)
+            self.notebook.add(self.tab_bios, text="Biografie attori")
+            from biografie_tab import BiografiePanel
+            self.bio_panel = BiografiePanel(self.tab_bios)
+            self.bio_panel.pack(fill="both", expand=True)
+        except Exception as _e:
+            self.bio_panel = None
+            print("BiografiePanel non disponibile:", _e)
+        _host = self.tab_subs
+
+        # --- connessione remota (Orange Pi) ---
+        frm0 = ttk.Frame(_host, padding=(8, 8, 8, 2))
+        frm0.pack(fill="x")
+        ttk.Label(frm0, text="Orange Pi:").pack(side="left")
+        self.ssh_host = tk.StringVar(value=self.cfg.get("ssh_host", "100.101.106.87"))
+        ttk.Entry(frm0, textvariable=self.ssh_host, width=18).pack(side="left", padx=4)
+        ttk.Label(frm0, text="utente").pack(side="left")
+        self.ssh_user = tk.StringVar(value=self.cfg.get("ssh_user", "orangepi"))
+        ttk.Entry(frm0, textvariable=self.ssh_user, width=10).pack(side="left", padx=4)
+        ttk.Button(frm0, text="🔌 Connetti", command=self.connect_remote).pack(side="left", padx=6)
+        self.remote_lbl = ttk.Label(frm0, text="● non connesso", foreground="#b00")
+        self.remote_lbl.pack(side="left", padx=8)
+        ttk.Button(frm0, text="🌐 Sfoglia SFTP…", command=self.browse_remote).pack(side="left", padx=4)
 
         # --- cartella ---
-        frm = ttk.Frame(root, padding=8)
+        frm = ttk.Frame(_host, padding=8)
         frm.pack(fill="x")
         ttk.Label(frm, text="Cartella video:").pack(side="left")
         self.folder_var = tk.StringVar(value=self.cfg.get("folder", ""))
@@ -474,7 +507,7 @@ class App:
         ttk.Button(frm, text="⬆ Su", command=self.tree_up).pack(side="left")
 
         # --- server url ---
-        frm2 = ttk.Frame(root, padding=(8, 0))
+        frm2 = ttk.Frame(_host, padding=(8, 0))
         frm2.pack(fill="x")
         ttk.Label(frm2, text="llama-server URL:").pack(side="left")
         self.url_var = tk.StringVar(value=self.cfg.get("url", LLAMA_URL_DEFAULT))
@@ -484,19 +517,19 @@ class App:
 
         # --- lista episodi ---
         cols = ("video", "srt_en", "output")
-        self.tree = ttk.Treeview(root, columns=cols, show="headings", height=10,
+        self.tree = ttk.Treeview(_host, columns=cols, show="headings", height=10,
                                  selectmode="extended")
         for c, w, t in zip(cols, (340, 220, 220), ("Video", "SRT inglese", "Output IT")):
             self.tree.heading(c, text=t)
             self.tree.column(c, width=w, anchor="w")
         self.tree.pack(fill="both", expand=True, padx=8, pady=6)
         self.tree.bind("<Double-Button-1>", self.tree_double_click)
-        hint = ttk.Label(root, text="Selezione: Ctrl+clic = multipla · Shift+clic = intervallo · nessuna selezione = tutti",
+        hint = ttk.Label(_host, text="Selezione: Ctrl+clic = multipla · Shift+clic = intervallo · nessuna selezione = tutti",
                          foreground="#888", font=("sans", 8))
         hint.pack(anchor="w", padx=12)
 
         # --- pulsanti ---
-        frm3 = ttk.Frame(root, padding=8)
+        frm3 = ttk.Frame(_host, padding=8)
         frm3.pack(fill="x")
         self.btn_start = ttk.Button(frm3, text="▶ Avvia traduzione", command=self.start)
         self.btn_start.pack(side="left")
@@ -506,9 +539,13 @@ class App:
         self.progress.pack(side="left", fill="x", expand=True, padx=10)
 
         # --- log ---
-        self.log_txt = scrolledtext.ScrolledText(root, height=14, state="disabled",
+        self.log_txt = scrolledtext.ScrolledText(_host, height=14, state="disabled",
                                                  font=("monospace", 9))
         self.log_txt.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+
+        if self.bio_panel is not None:
+            self.bio_panel.url_var = self.url_var
+            self.bio_panel.folder_var = self.folder_var
 
         root.protocol("WM_DELETE_WINDOW", self.on_close)
         self.root.after(200, self.poll_queue)
@@ -546,6 +583,57 @@ class App:
         except queue.Empty:
             pass
         self.root.after(200, self.poll_queue)
+
+    # ------- remoto (SFTP) -------
+    def connect_remote(self):
+        host = self.ssh_host.get().strip()
+        user = self.ssh_user.get().strip() or "orangepi"
+        if not host:
+            messagebox.showerror("Errore", "Inserisci l'host")
+            return
+        self.log(f"🔌 connessione a {host}…")
+        threading.Thread(target=self._connect_remote_bg, args=(host, user), daemon=True).start()
+
+    def _connect_remote_bg(self, host, user):
+        try:
+            import biografie_translator as bt
+            import json as _json
+            pw = None
+            try:
+                pw = _json.loads((Path.home() / ".config" / "srt_translator_gui.json").read_text()).get("ssh_pass")
+            except Exception:
+                pass
+            c = bt.SftpClient(host, user=user, password=pw)
+            self._sftp = c
+            self._remote_host = host
+            self.cfg["ssh_host"] = host
+            self.cfg["ssh_user"] = user
+            save_config(self.cfg)
+            self.root.after(0, lambda: self.remote_lbl.config(text="● connesso", foreground="#070"))
+            self.log(f"✅ connesso a {host} come {user}")
+            self.root.after(0, self.scan)
+        except Exception as e:
+            self._sftp = None
+            self.root.after(300, lambda: self.remote_lbl.config(text="● non connesso", foreground="#b00"))
+            self.log(f"❌ connessione fallita: {e}")
+
+    def browse_remote(self):
+        if not self._sftp:
+            messagebox.showinfo("Prima connetti", "Premi 🔌 Connetti per collegarti all'Orange.")
+            return
+        from biografie_sftp_browser import SftpBrowser
+        b = SftpBrowser(self.root, self._on_remote_dir, host=self._remote_host or self.ssh_host.get().strip(),
+                        user=self.ssh_user.get().strip() or "orangepi")
+        try:
+            b.client = self._sftp
+            b.cur = self._sftp.sftp.normalize(".")
+            b.refresh()
+        except Exception:
+            pass
+
+    def _on_remote_dir(self, path):
+        self.folder_var.set(path)
+        self.scan()
 
     def browse(self):
         """Browser cartella custom: mostra solo Home e dischi montati esterni."""
@@ -604,7 +692,7 @@ class App:
             })
         self.root.after(0, lambda: self._fill_tree(folder, rows))
 
-    def _fill_tree(self, folder, rows):
+    def _fill_tree(self, folder, rows, remote=False):
         self.tree.delete(*self.tree.get_children())
         self._row_meta = {}
         for r in rows:
@@ -612,8 +700,9 @@ class App:
             self._row_meta[iid] = r
         n_series = sum(1 for r in rows if r["kind"] == "series")
         n_videos = sum(1 for r in rows if r["kind"] == "video")
-        self.log(f"📂 {folder} — {n_series} serie, {n_videos} video diretti")
-        if folder.exists():
+        loc = "SFTP" if remote else "locale"
+        self.log(f"📂 [{loc}] {folder} — {n_series} serie, {n_videos} video diretti")
+        if remote or (hasattr(folder, "exists") and folder.exists()):
             self.cfg["folder"] = str(folder)
             self.cfg["url"] = self.url_var.get().strip()
             save_config(self.cfg)
@@ -627,16 +716,66 @@ class App:
             self.scan()
 
     def tree_up(self):
-        cur = Path(self.folder_var.get().strip())
+        p = self.folder_var.get().strip()
+        if self._remote_path():
+            parent = posixpath.dirname(p.rstrip("/")) or "/"
+            self.folder_var.set(parent)
+            self.scan()
+            return
+        cur = Path(p)
         parent = cur.parent
         if parent != cur:
             self.folder_var.set(str(parent))
             self.scan()
 
+    def _is_remote(self):
+        return bool(self._sftp) and self.folder_var.get().strip().startswith("/") is False or (
+            bool(self._sftp) and self._remote_path())
+
+    def _remote_path(self):
+        """True se il percorso corrente va letto via SFTP."""
+        p = self.folder_var.get().strip()
+        if not self._sftp or not p:
+            return False
+        if p.startswith("/home/flavio") or p.startswith("/mnt/") or p.startswith("/media/"):
+            # percorso locale del G10: esiste in locale? allora locale
+            return not Path(p).exists()
+        return True
+
     def scan(self):
+        if self._remote_path():
+            if getattr(self, "_scanning", False):
+                return
+            self._scanning = True
+            threading.Thread(target=self.scan_remote_bg, daemon=True).start()
+            return
         threading.Thread(target=self.scan_bg, daemon=True).start()
 
+    def scan_remote_bg(self):
+        import sottotitoli_remote as sr
+        folder = self.folder_var.get().strip()
+        client = self._sftp
+        rows = []
+        try:
+            for p, name, n in sr.list_dirs_remote(client, folder):
+                rows.append({"kind": "series", "path": p,
+                             "video": f"📁 {name}/", "srt_en": f"{n} video", "output": ""})
+            for v in sr.list_videos_remote(client, folder, recursive=False):
+                en = sr.find_existing_english_srt_remote(client, v)
+                out = sr.output_it_path_remote(v)
+                rows.append({"kind": "video", "path": v,
+                             "video": "🎬 " + posixpath.basename(v),
+                             "srt_en": posixpath.basename(en) if en else "— (da estrarre)",
+                             "output": posixpath.basename(out) + (" ✅" if sr.exists_remote(client, out) else "")})
+        except Exception as e:
+            self.log(f"❌ scansione remota fallita: {e}")
+        self._scanning = False
+        self.root.after(0, lambda: self._fill_tree(Path(folder), rows, remote=True))
+
     def start(self):
+        if self._remote_path():
+            self.start_remote()
+            return
         folder = Path(self.folder_var.get().strip())
         if not folder.exists():
             messagebox.showerror("Errore", "Cartella non valida")
@@ -714,6 +853,99 @@ class App:
         self.worker = threading.Thread(target=self.run_batch, args=(vids, url, overwrite), daemon=True)
         self.worker.start()
 
+    def start_remote(self):
+        """Traduzione sottotitoli su cartella remota (SFTP)."""
+        import sottotitoli_remote as sr
+        folder = self.folder_var.get().strip()
+        url = self.url_var.get().strip()
+        if not check_llama(url):
+            messagebox.showerror("Errore", "llama-server non raggiungibile.\nAvvia: llm")
+            return
+        client = self._sftp
+        self.log(f"🔍 scansione remota {folder}…")
+        try:
+            vids_all = sr.list_videos_remote(client, folder, recursive=True)
+        except Exception as e:
+            messagebox.showerror("Errore", f"Scansione remota fallita: {e}")
+            return
+        if not vids_all:
+            messagebox.showinfo("Info", "Nessun video trovato nella cartella remota.")
+            return
+
+        # selezione dalla tabella
+        selected = self.tree.selection()
+        meta = getattr(self, "_row_meta", {})
+        if selected:
+            vids = []
+            for i in selected:
+                m = meta.get(i)
+                if not m:
+                    continue
+                if m["kind"] == "video":
+                    vids.append(m["path"])
+                else:
+                    vids += sr.list_videos_remote(client, m["path"], recursive=True)
+            seen = set()
+            vids = [v for v in vids if not (v in seen or seen.add(v))]
+            self.log(f"🎯 Selezione manuale: {len(selected)} righe → {len(vids)} video")
+            if not vids:
+                return
+        else:
+            if not messagebox.askyesno(
+                    "Conferma",
+                    f"Nessuna riga selezionata.\nNella cartella remota ci sono {len(vids_all)} video.\n"
+                    f"Tradurre TUTTI ricorsivamente?\n\n(Annulla → seleziona con Ctrl/Shift clic)"):
+                return
+            vids = vids_all
+
+        self.stop_event.clear()
+        # .it.srt gia' presenti?
+        overwrite = False
+        existing = [v for v in vids if sr.exists_remote(client, sr.output_it_path_remote(v))]
+        if existing:
+            preview = "\n".join("  • " + posixpath.basename(sr.output_it_path_remote(v)) for v in existing[:15])
+            more = f"\n  … e altri {len(existing)-15}" if len(existing) > 15 else ""
+            if not messagebox.askyesno(
+                    "Sottotitoli IT già presenti",
+                    f"Trovati {len(existing)} sottotitoli italiani già esistenti:\n\n{preview}{more}\n\n"
+                    f"Vuoi SOVRASCRIVERLI?\n\n(Sì = ritraduce tutto, No = li salta)"):
+                vids = [v for v in vids if not sr.exists_remote(client, sr.output_it_path_remote(v))]
+                self.log(f"↩️ {len(existing)} episodi con .it.srt saranno saltati")
+                if not vids:
+                    messagebox.showinfo("Info", "Nessun video da tradurre: tutti hanno già il .it.srt")
+                    return
+            else:
+                overwrite = True
+
+        self.btn_start.config(state="disabled")
+        self.btn_stop.config(state="normal")
+        self.worker = threading.Thread(target=self.run_batch_remote,
+                                       args=(vids, url, overwrite), daemon=True)
+        self.worker.start()
+
+    def run_batch_remote(self, vids, url, overwrite=False):
+        import sottotitoli_remote as sr
+        client = self._sftp
+        total = len(vids)
+        ok = err = skip = 0
+        for i, v in enumerate(vids, 1):
+            if self.stop_event.is_set():
+                self.log("⏸ Batch fermato dall'utente")
+                break
+            self.set_progress(i - 1, total)
+            res = sr.translate_episode_remote(client, v, url, self.log, self.stop_event,
+                                              parse_srt, save_srt, translate_text,
+                                              overwrite=overwrite)
+            if res == "ok":
+                ok += 1
+            elif res == "skip":
+                skip += 1
+            elif res == "error":
+                err += 1
+            self.set_progress(i, total)
+        self.log(f"\n🏁 Fine: ok={ok}  saltati={skip}  errori={err}")
+        self.queue.put(("done", None))
+
     def run_batch(self, vids, url, overwrite=False):
         total = len(vids)
         ok = err = skip = 0
@@ -722,7 +954,8 @@ class App:
                 self.log("⏸ Batch fermato dall'utente")
                 break
             self.set_progress(i - 1, total)
-            self.log(f"\n{'='*50}\n[{i}/{total}] {v.name}\n{'='*50}")
+            _vn = posixpath.basename(v) if isinstance(v, str) else v.name
+            self.log(f"\n{'='*50}\n[{i}/{total}] {_vn}\n{'='*50}")
             res = process_episode(v, url, self.log, self.stop_event, overwrite)
             if res == "ok":
                 ok += 1
@@ -743,6 +976,12 @@ class App:
             if not messagebox.askyesno("Uscita", "Traduzione in corso. Uscire comunque?"):
                 return
             self.stop_event.set()
+        # chiudi in modo pulito il pannello biografie (ferma thread + chiude SFTP)
+        try:
+            if getattr(self, "bio_panel", None) is not None:
+                self.bio_panel.destroy()
+        except Exception:
+            pass
         self.root.destroy()
 
 
